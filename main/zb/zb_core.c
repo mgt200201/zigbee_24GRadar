@@ -20,6 +20,7 @@
 #include "zb/zb_cluster.h"
 #include "zb/zb_sensor.h"
 #include "zb/zb_ota.h"
+#include "hal/hal_radar.h"
 #include "product/product.h"
 #include "product/product_config.h"
 
@@ -56,6 +57,63 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
         zb_sensor_store_to_zcl();
         zb_sensor_report_state();
         zb_ota_query_now();
+        return ESP_OK;
+    }
+
+    /* 雷达参数写入: 0x0406 PIR 延时 / 0xFC11 自定义簇 距离门与灵敏度
+     * 校验与 NVS 落盘在 hal_radar_set_cfg() 内完成, 实际下发给雷达模块
+     * 由 sensor 任务在非 ZBOSS 上下文中异步执行。 */
+    if (val == NULL) {
+        return ESP_OK;
+    }
+
+    radar_config_t cfg;
+    hal_radar_get_cfg(&cfg);
+    const uint16_t size = message->attribute.data.size;
+    bool cfg_changed = false;
+
+    if (message->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING) {
+        uint16_t v = 0;
+        switch (message->attribute.id) {
+        case ESP_ZB_ZCL_ATTR_OCCUPANCY_SENSING_PIR_OCC_TO_UNOCC_DELAY_ID:
+            if (size >= sizeof(v)) {
+                memcpy(&v, val, sizeof(v));
+                cfg.unmanned_delay_s = v;
+                cfg_changed = true;
+            }
+            break;
+        case ESP_ZB_ZCL_ATTR_OCCUPANCY_SENSING_PIR_UNOCC_TO_OCC_DELAY_ID:
+            if (size >= sizeof(v)) {
+                memcpy(&v, val, sizeof(v));
+                cfg.occupied_delay_s = v;
+                cfg_changed = true;
+            }
+            break;
+        default:
+            break;
+        }
+    } else if (message->info.cluster == ZB_CLUSTER_ID_RADAR_CUSTOM && size >= 1) {
+        switch (message->attribute.id) {
+        case ZB_ATTR_RADAR_MAX_MOTION_GATE: cfg.max_motion_gate = val[0]; cfg_changed = true; break;
+        case ZB_ATTR_RADAR_MAX_STATIC_GATE: cfg.max_static_gate = val[0]; cfg_changed = true; break;
+        case ZB_ATTR_RADAR_MOTION_SENS:     cfg.motion_sens     = val[0]; cfg_changed = true; break;
+        case ZB_ATTR_RADAR_STATIC_SENS:     cfg.static_sens     = val[0]; cfg_changed = true; break;
+        case ZB_ATTR_RADAR_MAX_DISTANCE:
+            if (size >= sizeof(uint16_t)) {
+                uint16_t d = 0;
+                memcpy(&d, val, sizeof(d));
+                cfg.max_distance_cm = d;
+                cfg_changed = true;
+            }
+            break;
+        default: break;
+        }
+    }
+
+    if (cfg_changed) {
+        ESP_LOGI(TAG, "Radar cfg write: cluster(0x%x) attr(0x%x)",
+                 message->info.cluster, message->attribute.id);
+        hal_radar_set_cfg(&cfg);
     }
     return ESP_OK;
 }
@@ -140,6 +198,7 @@ void zb_task(void *arg)
 
     esp_zb_device_register(ep);
     zb_cluster_enable_attr_reporting();
+    zb_cluster_setup_reporting();
     esp_zb_core_action_handler_register(zb_action_handler);
     esp_zb_set_primary_network_channel_set(ZB_PRIMARY_CHANNEL_MASK);
     ESP_ERROR_CHECK(esp_zb_start(false));

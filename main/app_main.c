@@ -49,6 +49,7 @@ static void on_button_event(hal_button_event_t event)
         ESP_LOGI(TAG, "BTN: LONG PRESS (5s)");
         if (!esp_zb_bdb_is_factory_new()) {
             ESP_LOGI(TAG, "Leave configured network → factory reset");
+            hal_radar_factory_reset();   /* 雷达参数存于独立 NVS, 一并复位 */
             esp_zb_scheduler_alarm((esp_zb_callback_t)factory_reset_zb, 0, 10);
         } else if (!zb_network_is_commissioning()) {
             zb_network_start_steering();

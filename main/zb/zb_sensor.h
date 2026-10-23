@@ -22,6 +22,9 @@ void zb_sensor_task(void *arg);
 /* 把当前值写入 ZCL 属性 (上电/入网/网关 0x1FFF 查询时调用) */
 void zb_sensor_store_to_zcl(void);
 
+/* 把雷达遥测 (状态/距离/能量/光敏) 刷入自定义簇属性 (仅在 ZBOSS 上下文调用) */
+void zb_sensor_store_radar_to_zcl(void);
+
 /* 主动向网关上报光照与有人状态 (仅在 ZBOSS 上下文调用) */
 void zb_sensor_report_state(void);
 
