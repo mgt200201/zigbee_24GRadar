@@ -32,8 +32,8 @@ extern "C" {
  * 注意: 每次 OTA 升级版本必须严格递增, 否则设备端拒绝。 */
 #define PRODUCT_FW_VERSION_MAJOR     1
 #define PRODUCT_FW_VERSION_MINOR     0
-#define PRODUCT_FW_VERSION_REVISION  0
-#define PRODUCT_FW_VERSION_STRING    "1.0.0"
+#define PRODUCT_FW_VERSION_REVISION  2
+#define PRODUCT_FW_VERSION_STRING    "1.0.2"
 
 /* ── 设备标识 ────────────────────────────────────────────────────── */
 #define PRODUCT_SERIAL_NUMBER        "MGCRADAR0001"

@@ -102,8 +102,10 @@ void app_main(void)
     /* 5. 传感器状态 */
     zb_sensor_init();
 
-    /* 6. 创建任务 */
-    xTaskCreate(zb_task,               "zb_main",     4096, NULL, 5, NULL);
+    /* 6. 创建任务
+     * zb_main 需承载 Zigbee 协议栈 + 应用回调(OTA 文件头解析等), Debug 构建
+     * 下栈帧偏大, 因此给 6144 而不是 4096; flash 写由 zb_ota 的独立任务负责。 */
+    xTaskCreate(zb_task,               "zb_main",     6144, NULL, 5, NULL);
     xTaskCreate(hal_button_task,       "button",      4096, NULL, 5, NULL);
     xTaskCreate(zb_network_check_task, "zb_nwk_chk",  4096, NULL, 4, NULL);
     xTaskCreate(zb_sensor_task,        "sensor",      4096, NULL, 4, NULL);

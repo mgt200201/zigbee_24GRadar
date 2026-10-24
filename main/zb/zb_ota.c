@@ -7,11 +7,16 @@
  * 协议流程(ZCL OTA Upgrade 0x0019, 客户端):
  *   Query Next Image → 网关回复 Image Notify / Query Response
  *   → ESP_ZB_CORE_OTA_UPGRADE_VALUE_CB_ID 依次回调:
- *       START  : 校验厂商码/镜像类型/版本, 打开非活动 OTA 分区
- *       RECEIVE: 逐块写入 (ESP-IDF esp_ota_write)
- *       CHECK  : 整包完成, 校验 header 中的 image_size 与实际写入一致
- *       FINISH : 完成 esp_ota_end + esp_ota_set_boot_partition, 重启
- *       ABORT  : esp_ota_abort, 保持当前固件不变
+ *       START  : 校验厂商码/镜像类型/版本, 登记会话并向写 flash 的工作任务
+ *                投递 BEGIN (打开/擦除非活动 OTA 分区)
+ *       RECEIVE: 剥离 OTA 文件头后把应用数据块入队, 由工作任务 esp_ota_write
+ *       CHECK  : 整包完成, 校验 SubElement 声明的 app 长度与已写入一致
+ *       FINISH : 工作任务执行 esp_ota_end + esp_ota_set_boot_partition, 重启
+ *       ABORT  : 工作任务回收句柄, 保持当前固件不变
+ *
+ * 注意: esp_ota_* 是 flash 操作, 绝不能在 ZBOSS 任务(action handler)里执行,
+ *       否则会打乱协议栈的临界区嵌套计数并触发
+ *       assert failed: vPortExitCritical (port_uxCriticalNesting[0] > 0)。
  */
 
 #include "zb/zb_ota.h"
@@ -29,6 +34,9 @@
 #include "esp_zigbee_ota.h"
 #include "zcl/esp_zigbee_zcl_ota.h"
 #include "zcl/esp_zigbee_zcl_command.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "product/product.h"
 #include "product/product_config.h"
 
@@ -106,6 +114,7 @@ typedef struct {
     uint32_t                app_len;     /**< SubElement 声明的应用镜像长度(校验用) */
     uint32_t                progress_mark; /**< 上次进度日志的 received 位置 */
     volatile bool           stalled;     /**< 停滞看门狗置位, 下一个回调中止本次 OTA */
+    bool                    finish_posted; /**< FINISH 已投递给工作任务, 避免重复 */
 } zb_ota_ctx_t;
 
 static zb_ota_ctx_t s_ota;
@@ -116,16 +125,159 @@ static bool                 s_stall_timer_created;
 
 /* ── 工具函数 ──────────────────────────────────────────────────── */
 
-static void ota_reset_ctx(void)
+/* ── 写 flash 的工作任务 ─────────────────────────────────────────
+ * esp_ota_* 是 flash 操作(擦除时会 yield, 并自行开关中断/缓存)。直接在
+ * ZBOSS 的 action handler 里执行会打乱协议栈自己维护的临界区嵌套计数,
+ * 实测表现为升级中途崩溃:
+ *   assert failed: vPortExitCritical port.c:614 (port_uxCriticalNesting[0] > 0)
+ * 因此回调里只做协议解析 + 入队, 由独立任务真正写 flash。 */
+typedef enum {
+    OTA_MSG_BEGIN = 0,   /* 打开/擦除目标分区 */
+    OTA_MSG_DATA,        /* 写入一块应用数据 */
+    OTA_MSG_FINISH,      /* 校验 + 切换启动分区 + 重启 */
+    OTA_MSG_ABORT,       /* 回收句柄, 保持当前固件 */
+    OTA_MSG_MARK_VALID,  /* 新固件首次启动: 取消回滚标记(写 otadata) */
+} ota_msg_type_t;
+
+typedef struct {
+    uint8_t  type;
+    uint16_t len;
+    uint32_t image_size;                        /* BEGIN 用 */
+    uint8_t  data[ZB_OTA_MAX_BLOCK_SIZE];
+} ota_msg_t;
+
+#define OTA_WORKER_STACK   6144
+#define OTA_WORKER_PRIO    5
+#define OTA_QUEUE_DEPTH    8   /* 覆盖 esp_ota_begin 擦除分区期间的入队堆积 */
+
+static QueueHandle_t s_ota_queue;
+
+static void ota_worker_task(void *arg)
 {
-    if (s_stall_timer_created && s_stall_timer) {
-        esp_timer_stop(s_stall_timer);
+    (void)arg;
+    ota_msg_t m;
+
+    for (;;) {
+        if (xQueueReceive(s_ota_queue, &m, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        switch (m.type) {
+        case OTA_MSG_BEGIN: {
+            /* 上一会话若残留句柄, 先回收, 避免重复打开同一分区 */
+            if (s_ota.handle_valid) {
+                esp_ota_abort(s_ota.ota_handle);
+                s_ota.handle_valid = false;
+            }
+            esp_ota_handle_t h = 0;
+            esp_err_t err = esp_ota_begin(s_ota.target_part, m.image_size, &h);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "OTA aborted: esp_ota_begin failed: %s", esp_err_to_name(err));
+                s_ota.handle_valid = false;
+                s_ota.state = ZB_OTA_STATE_ABORTED;
+                break;
+            }
+            s_ota.ota_handle   = h;
+            s_ota.handle_valid = true;
+            break;
+        }
+        case OTA_MSG_DATA:
+            if (!s_ota.handle_valid) {
+                break;
+            }
+            if (esp_ota_write(s_ota.ota_handle, m.data, m.len) != ESP_OK) {
+                ESP_LOGE(TAG, "OTA aborted: esp_ota_write failed");
+                esp_ota_abort(s_ota.ota_handle);
+                s_ota.handle_valid = false;
+                s_ota.state = ZB_OTA_STATE_ABORTED;
+            }
+            break;
+        case OTA_MSG_ABORT:
+            if (s_ota.handle_valid) {
+                esp_ota_abort(s_ota.ota_handle);
+                s_ota.handle_valid = false;
+            }
+            break;
+        case OTA_MSG_FINISH: {
+            if (!s_ota.handle_valid) {
+                break;
+            }
+            s_ota.handle_valid = false;
+            /* esp_ota_end 会校验镜像的 esp_image_header 与 SHA256(若启用) */
+            if (esp_ota_end(s_ota.ota_handle) != ESP_OK) {
+                ESP_LOGE(TAG, "OTA aborted: image verification failed (esp_ota_end)");
+                s_ota.state = ZB_OTA_STATE_ABORTED;
+                break;
+            }
+            if (esp_ota_set_boot_partition(s_ota.target_part) != ESP_OK) {
+                ESP_LOGE(TAG, "OTA aborted: set boot partition failed");
+                s_ota.state = ZB_OTA_STATE_ABORTED;
+                break;
+            }
+            ESP_LOGW(TAG, "OTA verified, rebooting into new firmware (0x%08lx)",
+                     (unsigned long)s_ota.image_version);
+            s_ota.state = ZB_OTA_STATE_IDLE;
+            esp_restart();   /* 不返回 */
+            break;
+        }
+        case OTA_MSG_MARK_VALID: {
+            const esp_partition_t *running = esp_ota_get_running_partition();
+            esp_ota_img_states_t st;
+            if (esp_ota_get_state_partition(running, &st) == ESP_OK &&
+                st == ESP_OTA_IMG_PENDING_VERIFY) {
+                ESP_LOGI(TAG, "first boot of new firmware, marking valid");
+                esp_ota_mark_app_valid_cancel_rollback();
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
-    if (s_ota.handle_valid) {
-        esp_ota_abort(s_ota.ota_handle);
+}
+
+static bool ota_worker_ensure(void)
+{
+    if (s_ota_queue) {
+        return true;
     }
-    memset(&s_ota, 0, sizeof(s_ota));
-    s_ota.state = ZB_OTA_STATE_IDLE;
+    s_ota_queue = xQueueCreate(OTA_QUEUE_DEPTH, sizeof(ota_msg_t));
+    if (!s_ota_queue) {
+        ESP_LOGE(TAG, "OTA worker queue create failed");
+        return false;
+    }
+    if (xTaskCreate(ota_worker_task, "ota_write", OTA_WORKER_STACK, NULL,
+                    OTA_WORKER_PRIO, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "OTA worker task create failed");
+        vQueueDelete(s_ota_queue);
+        s_ota_queue = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* 入队一条消息; 正常工作流下队列不会满(网关逐块请求), 超时即视为异常 */
+static bool ota_post(const ota_msg_t *m)
+{
+    if (!s_ota_queue) {
+        return false;
+    }
+    return xQueueSend(s_ota_queue, m, pdMS_TO_TICKS(1000)) == pdTRUE;
+}
+
+static bool ota_post_data(const uint8_t *data, uint16_t len)
+{
+    ota_msg_t m = { .type = OTA_MSG_DATA, .len = len };
+    if (len > sizeof(m.data)) {
+        return false;
+    }
+    memcpy(m.data, data, len);
+    return ota_post(&m);
+}
+
+static bool ota_post_simple(ota_msg_type_t type)
+{
+    ota_msg_t m = { .type = (uint8_t)type };
+    return ota_post(&m);
 }
 
 /* 停滞看门狗回调: 只置位标记并告警, 具体中止在下一个 ZBOSS 回调里执行,
@@ -164,35 +316,33 @@ static void ota_stall_arm(void)
 static void ota_fail(const char *reason)
 {
     ESP_LOGE(TAG, "OTA aborted: %s", reason);
-    ota_reset_ctx();
-    s_ota.state = ZB_OTA_STATE_ABORTED;
-}
-
-/* 应用载荷已完整写入分区(权威值 = SubElement 声明的 app_len)时, 自行完成
- * esp_ota 收尾并重启, 不再等待 ZBOSS 派发 CHECK/FINISH。
- * 原因: ZBOSS OTA Server 宣告的 image_size = 文件字节数 + 64B(ZBOSS 内部
- * 构造的文件头), 客户端按宣告值计数, 而传输只下发文件本身, 永远差 64B,
- * 客户端因此不会发 Upgrade End, CHECK/FINISH 永不触发, 设备卡死。 */
-static void ota_complete_locally(void)
-{
     if (s_stall_timer_created && s_stall_timer) {
         esp_timer_stop(s_stall_timer);
     }
-    esp_err_t err = esp_ota_end(s_ota.ota_handle);
-    s_ota.handle_valid = false;
-    if (err != ESP_OK) {
-        ota_fail("image verification failed (esp_ota_end)");
+    s_ota.state = ZB_OTA_STATE_ABORTED;
+    /* 交由工作任务回收已打开的 ota 句柄(flash 操作不能在 ZBOSS 任务里做) */
+    ota_post_simple(OTA_MSG_ABORT);
+}
+
+/* 应用载荷已完整写入分区(权威值 = SubElement 声明的 app_len)时, 自行完成
+ * 收尾并重启, 不再等待 ZBOSS 派发 CHECK/FINISH。
+ * 原因: ZBOSS OTA Server 宣告的 image_size = 文件字节数 + 64B(ZBOSS 内部
+ * 构造的文件头), 客户端按宣告值计数, 而传输只下发文件本身, 永远差 64B,
+ * 客户端因此不会发 Upgrade End, CHECK/FINISH 永不触发, 设备卡死。
+ * 实际的 esp_ota_end/切换分区由工作任务执行。 */
+static void ota_complete_async(void)
+{
+    if (s_ota.finish_posted) {
         return;
     }
-    err = esp_ota_set_boot_partition(s_ota.target_part);
-    if (err != ESP_OK) {
-        ota_fail("set boot partition failed");
-        return;
+    s_ota.finish_posted = true;
+    if (s_stall_timer_created && s_stall_timer) {
+        esp_timer_stop(s_stall_timer);
     }
-    ESP_LOGW(TAG, "OTA payload complete (announced image_size=file+64B), "
-                  "skipping server FINISH, rebooting into 0x%08lx",
-             (unsigned long)s_ota.image_version);
-    esp_restart();   /* 不返回 */
+    s_ota.state = ZB_OTA_STATE_APPLYING;
+    if (!ota_post_simple(OTA_MSG_FINISH)) {
+        s_ota.state = ZB_OTA_STATE_ABORTED;
+    }
 }
 
 /** 是否允许接受该镜像: 厂商码/镜像类型必须匹配, 版本必须高于当前 */
@@ -250,23 +400,36 @@ static esp_err_t ota_on_start(const esp_zb_zcl_ota_upgrade_value_message_t *msg)
         return ESP_ERR_INVALID_SIZE;
     }
 
-    /* esp_ota_begin 会擦除目标分区; 原运行分区不受影响 */
-    esp_ota_handle_t handle = 0;
-    esp_err_t err = esp_ota_begin(target, isize, &handle);
-    if (err != ESP_OK) {
-        ota_fail("esp_ota_begin failed");
-        return err;
+    /* esp_ota_begin 会擦除目标分区; 原运行分区不受影响。
+     * 擦除属于 flash 操作, 交给工作任务执行, 这里只登记会话并投递 BEGIN。 */
+    if (!ota_worker_ensure()) {
+        ota_fail("OTA worker unavailable");
+        return ESP_ERR_NO_MEM;
     }
 
-    memset(&s_ota, 0, sizeof(s_ota));
-    s_ota.state         = ZB_OTA_STATE_RECEIVING;
-    s_ota.target_part   = target;
-    s_ota.ota_handle    = handle;
-    s_ota.handle_valid  = true;
-    s_ota.image_size    = isize;
-    s_ota.manufacturer  = manuf;
-    s_ota.image_type    = itype;
-    s_ota.image_version = ver;
+    /* 只清本会话的解析状态, 不 memset 整个 ctx: 工作任务可能仍在处理
+     * 上一会话的 ABORT/DATA。 */
+    s_ota.skip_len       = 0;
+    s_ota.skip_got       = 0;
+    s_ota.header_ok      = false;
+    s_ota.app_len        = 0;
+    s_ota.received       = 0;
+    s_ota.progress_mark  = 0;
+    s_ota.stalled        = false;
+    s_ota.finish_posted  = false;
+    s_ota.handle_valid   = false;   /* 工作任务打开分区后置位 */
+    s_ota.target_part    = target;
+    s_ota.image_size     = isize;
+    s_ota.manufacturer   = manuf;
+    s_ota.image_type     = itype;
+    s_ota.image_version  = ver;
+    s_ota.state          = ZB_OTA_STATE_RECEIVING;
+
+    ota_msg_t begin = { .type = OTA_MSG_BEGIN, .image_size = isize };
+    if (!ota_post(&begin)) {
+        ota_fail("failed to queue OTA begin");
+        return ESP_ERR_NO_MEM;
+    }
 
     ESP_LOGI(TAG, "OTA start: ver=0x%08lx size=%lu slot=%s",
              (unsigned long)s_ota.image_version, (unsigned long)s_ota.image_size, target->label);
@@ -276,7 +439,7 @@ static esp_err_t ota_on_start(const esp_zb_zcl_ota_upgrade_value_message_t *msg)
 
 static esp_err_t ota_on_receive(const esp_zb_zcl_ota_upgrade_value_message_t *msg)
 {
-    if (s_ota.state != ZB_OTA_STATE_RECEIVING || !s_ota.handle_valid) {
+    if (s_ota.state != ZB_OTA_STATE_RECEIVING) {
         ESP_LOGW(TAG, "RECEIVE without active session");
         return ESP_ERR_INVALID_STATE;
     }
@@ -363,11 +526,9 @@ static esp_err_t ota_on_receive(const esp_zb_zcl_ota_upgrade_value_message_t *ms
          * app 中部开始(esp_ota 报 invalid magic byte, saw 0x00)。 */
         size_t excess = s_ota.skip_got - s_ota.skip_len;
         if (excess > 0) {
-            esp_err_t err = esp_ota_write(s_ota.ota_handle,
-                                          s_ota.skip_buf + s_ota.skip_len, excess);
-            if (err != ESP_OK) {
-                ota_fail("esp_ota_write header flush");
-                return err;
+            if (!ota_post_data(s_ota.skip_buf + s_ota.skip_len, (uint16_t)excess)) {
+                ota_fail("OTA write queue full (header flush)");
+                return ESP_ERR_NO_MEM;
             }
             s_ota.received += (uint32_t)excess;
         }
@@ -375,10 +536,9 @@ static esp_err_t ota_on_receive(const esp_zb_zcl_ota_upgrade_value_message_t *ms
     }
 
     if (len > 0) {
-        esp_err_t err = esp_ota_write(s_ota.ota_handle, data, len);
-        if (err != ESP_OK) {
-            ota_fail("esp_ota_write failed");
-            return err;
+        if (!ota_post_data(data, (uint16_t)len)) {
+            ota_fail("OTA write queue full");
+            return ESP_ERR_NO_MEM;
         }
         s_ota.received += (uint32_t)len;
     }
@@ -396,15 +556,16 @@ static esp_err_t ota_on_receive(const esp_zb_zcl_ota_upgrade_value_message_t *ms
     /* 应用载荷收满(权威值 = SubElement 声明的 app_len)。网关宣告的 image_size
      * 比文件多 64B, ZBOSS 客户端不会派发 CHECK/FINISH, 必须自行收尾。 */
     if (s_ota.header_ok && s_ota.app_len > 0 && s_ota.received >= s_ota.app_len) {
-        ota_complete_locally();
-        return ESP_OK;   /* esp_restart 不返回; 校验失败时保持原固件 */
+        ota_complete_async();
+        return ESP_OK;
     }
 
     /* 进度日志: 每收满 64KB 打一行, 定位传输停在哪 */
     if (s_ota.header_ok && s_ota.app_len > 0 &&
         s_ota.received - s_ota.progress_mark >= ZB_OTA_PROGRESS_INTERVAL) {
-        ESP_LOGI(TAG, "OTA progress %lu/%lu",
-                 (unsigned long)s_ota.received, (unsigned long)s_ota.app_len);
+        ESP_LOGI(TAG, "OTA progress %lu/%lu (zb task stack free min %u B)",
+                 (unsigned long)s_ota.received, (unsigned long)s_ota.app_len,
+                 (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
         s_ota.progress_mark = s_ota.received;
     }
     ota_stall_arm();  /* 有数据到达, 重置停滞看门狗 */
@@ -413,7 +574,7 @@ static esp_err_t ota_on_receive(const esp_zb_zcl_ota_upgrade_value_message_t *ms
 
 static esp_err_t ota_on_check(void)
 {
-    if (s_ota.state != ZB_OTA_STATE_RECEIVING || !s_ota.handle_valid) {
+    if (s_ota.state != ZB_OTA_STATE_RECEIVING) {
         return ESP_ERR_INVALID_STATE;
     }
     if (s_ota.stalled) {
@@ -436,37 +597,18 @@ static esp_err_t ota_on_check(void)
             return ESP_ERR_INVALID_SIZE;
         }
     }
-    s_ota.state = ZB_OTA_STATE_APPLYING;
-    if (s_stall_timer_created && s_stall_timer) {
-        esp_timer_stop(s_stall_timer);  /* 收满了, 停止停滞看门狗 */
-    }
+    /* 收满了: 停止停滞看门狗, 交工作任务做 esp_ota_end + 切换分区 + 重启 */
+    ota_complete_async();
     return ESP_OK;
 }
 
 static esp_err_t ota_on_finish(void)
 {
-    if (s_ota.state != ZB_OTA_STATE_APPLYING || !s_ota.handle_valid) {
+    if (s_ota.state != ZB_OTA_STATE_APPLYING) {
         return ESP_ERR_INVALID_STATE;
     }
-
-    /* esp_ota_end 会校验镜像的 esp_image_header 与 SHA256(若启用) */
-    esp_err_t err = esp_ota_end(s_ota.ota_handle);
-    s_ota.handle_valid = false;
-    if (err != ESP_OK) {
-        ota_fail("image verification failed (esp_ota_end)");
-        return err;
-    }
-
-    err = esp_ota_set_boot_partition(s_ota.target_part);
-    if (err != ESP_OK) {
-        ota_fail("set boot partition failed");
-        return err;
-    }
-
-    ESP_LOGW(TAG, "OTA verified, rebooting into new firmware (0x%08lx)",
-             (unsigned long)s_ota.image_version);
-    s_ota.state = ZB_OTA_STATE_IDLE;
-    esp_restart();   /* 不返回 */
+    /* 本地已提前投递过 FINISH 时这里是幂等的 */
+    ota_complete_async();
     return ESP_OK;
 }
 
@@ -604,7 +746,7 @@ esp_err_t zb_ota_handle_action(esp_zb_core_action_callback_id_t callback_id, con
             return ota_on_finish();
         case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_ABORT:
             ESP_LOGW(TAG, "OTA aborted by server");
-            ota_reset_ctx();
+            ota_fail("aborted by server");
             return ESP_OK;
         default:
             return ESP_OK;
@@ -641,14 +783,12 @@ esp_err_t zb_ota_handle_action(esp_zb_core_action_callback_id_t callback_id, con
 
 void zb_ota_mark_app_valid_on_boot(void)
 {
-    /* 新固件首次启动成功后调用, 取消 bootloader 的回滚待定标记 */
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_LOGI(TAG, "first boot of new firmware, marking valid");
-        esp_ota_mark_app_valid_cancel_rollback();
+    /* 新固件首次启动成功后调用, 取消 bootloader 的回滚待定标记。
+     * 该接口会写 otadata, 同样不能在 Zigbee 任务里直接执行, 交给工作任务。 */
+    if (!ota_worker_ensure()) {
+        return;
     }
+    ota_post_simple(OTA_MSG_MARK_VALID);
 }
 
 zb_ota_state_t zb_ota_get_state(void)

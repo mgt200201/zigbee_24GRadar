@@ -86,10 +86,16 @@ void zb_network_on_steering_ok(void)
 
     esp_zb_ieee_addr_t ext_pan;
     esp_zb_get_extended_pan_id(ext_pan);
+    esp_zb_ieee_addr_t long_addr;
+    esp_zb_get_long_address(long_addr);
     ESP_LOGI(TAG, "PAN=0x%04x CH=%u SA=0x%04x",
              (unsigned int)esp_zb_get_pan_id(),
              (unsigned int)esp_zb_get_current_channel(),
              (unsigned int)esp_zb_get_short_address());
+    /* 字节序为小端, 网关/上位机显示时通常反序 */
+    ESP_LOGI(TAG, "IEEE=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x",
+             long_addr[7], long_addr[6], long_addr[5], long_addr[4],
+             long_addr[3], long_addr[2], long_addr[1], long_addr[0]);
 }
 
 void zb_network_on_steering_fail(void)
